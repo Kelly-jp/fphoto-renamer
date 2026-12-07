@@ -17,6 +17,7 @@ const EXIFTOOL_ARGS: &[&str] = &[
     "-Model",
     "-Saturation",
     "-ColorMode",
+    "-XMP-crs:LookName",
     "-CameraProfilesProfileName",
     "-LensMake",
     "-LensManufacturer",
@@ -137,6 +138,13 @@ fn pick_film_simulation_from_json(
     json: &JsonValue,
     prefer_development_profile: bool,
 ) -> Option<String> {
+    // Lightroom can store the selected look separately from its base camera profile.
+    if let Some(look) = pick_json_string(json, &["LookName"])
+        .and_then(|raw| normalize_film_simulation_from_camera_profile(&raw))
+    {
+        return Some(look);
+    }
+
     let camera_profile = pick_json_string(json, &["CameraProfile"])
         .and_then(|raw| normalize_film_simulation_from_camera_profile(&raw));
     if prefer_development_profile && camera_profile.is_some() {
@@ -685,6 +693,40 @@ mod tests {
         assert_eq!(
             pick_film_simulation_from_json(&json, false).as_deref(),
             Some("REALA ACE")
+        );
+    }
+
+    #[test]
+    fn embedded_look_overrides_base_profile_and_capture_film_mode() {
+        let json = json!({
+            "LookName": "Camera BLEACH BYPASS",
+            "CameraProfile": "Camera PROVIA/Standard",
+            "FilmMode": "Reala ACE"
+        });
+        assert_eq!(
+            pick_film_simulation_from_json(&json, false).as_deref(),
+            Some("ETERNA BLEACH BYPASS")
+        );
+        assert_eq!(
+            pick_film_simulation_from_json(&json, true).as_deref(),
+            Some("ETERNA BLEACH BYPASS")
+        );
+    }
+
+    #[test]
+    fn unrecognized_embedded_look_preserves_existing_profile_precedence() {
+        let json = json!({
+            "LookName": "Adobe Color",
+            "CameraProfile": "Camera PROVIA/Standard",
+            "FilmMode": "Reala ACE"
+        });
+        assert_eq!(
+            pick_film_simulation_from_json(&json, false).as_deref(),
+            Some("REALA ACE")
+        );
+        assert_eq!(
+            pick_film_simulation_from_json(&json, true).as_deref(),
+            Some("PROVIA")
         );
     }
 
