@@ -165,6 +165,10 @@ fn pick_film_simulation_from_json(
 
     for key in ["FilmSimulationName", "FilmSimulation", "FilmMode"] {
         if let Some(raw) = pick_json_string(json, &[key]) {
+            // Older ExifTool versions do not name the X-T6's FORTE CHROME mode.
+            if key == "FilmMode" && (raw.eq_ignore_ascii_case("Unknown (0xc00)") || raw == "3072") {
+                return map_fujifilm_film_mode(0xC00).map(str::to_owned);
+            }
             if let Some(mapped) = normalize_film_simulation_name(&raw, true) {
                 return Some(mapped);
             }
@@ -270,7 +274,9 @@ fn normalize_film_simulation_name(raw: &str, allow_unmapped: bool) -> Option<Str
     }
 
     let upper = text.to_ascii_uppercase();
-    let mapped = if upper.contains("REALA ACE") || upper.contains("REALA-ACE") {
+    let mapped = if matches!(upper.as_str(), "FORTE CHROME" | "FORTE-CHROME") {
+        Some("FORTE CHROME")
+    } else if upper.contains("REALA ACE") || upper.contains("REALA-ACE") {
         Some("REALA ACE")
     } else if upper.contains("NOSTALGIC NEG") || upper.contains("NOSTALGIC-NEG") {
         Some("NOSTALGIC Neg")
@@ -531,6 +537,7 @@ fn map_fujifilm_film_mode(code: u16) -> Option<&'static str> {
         0x900 => Some("BLEACH-BYPASS"),
         0xA00 => Some("NOSTALGIC-NEG"),
         0xB00 => Some("REALA ACE"),
+        0xC00 => Some("FORTE CHROME"),
         _ => None,
     }
 }
@@ -585,6 +592,7 @@ mod tests {
         assert_eq!(map_fujifilm_film_mode(0x000), Some("PROVIA"));
         assert_eq!(map_fujifilm_film_mode(0x700), Some("ETERNA"));
         assert_eq!(map_fujifilm_film_mode(0xB00), Some("REALA ACE"));
+        assert_eq!(map_fujifilm_film_mode(0xC00), Some("FORTE CHROME"));
         assert_eq!(map_fujifilm_film_mode(0xFFFF), None);
     }
 
@@ -694,6 +702,36 @@ mod tests {
             pick_film_simulation_from_json(&json, false).as_deref(),
             Some("REALA ACE")
         );
+    }
+
+    #[test]
+    fn forte_chrome_capture_with_different_exiftool_versions() {
+        for mode in [json!("Forte Chrome"), json!("Unknown (0xc00)"), json!(3072)] {
+            let json = json!({"FilmMode": mode});
+            assert_eq!(
+                pick_film_simulation_from_json(&json, false).as_deref(),
+                Some("FORTE CHROME")
+            );
+        }
+    }
+
+    #[test]
+    fn forte_chrome_look_overrides_provia_and_velvia() {
+        for (look, expected) in [
+            ("Camera FORTE CHROME", "FORTE CHROME"),
+            ("Camera FORTE-CHROME", "FORTE CHROME"),
+            ("Camera FORTE CHROME Custom", "Velvia"),
+        ] {
+            let json = json!({
+                "LookName": look,
+                "CameraProfile": "Camera PROVIA/Standard",
+                "FilmMode": "F2/Fujichrome (Velvia)"
+            });
+            assert_eq!(
+                pick_film_simulation_from_json(&json, false).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
