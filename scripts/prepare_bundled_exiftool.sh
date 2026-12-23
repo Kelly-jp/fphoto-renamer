@@ -86,6 +86,14 @@ extract_zip_archive() {
     return
   fi
 
+  # Git Bash can resolve tar to GNU tar, which cannot extract ZIP files.
+  if [[ "${OS:-}" == "Windows_NT" ]]; then
+    local windows_tar
+    windows_tar="$(cygpath -S)/tar.exe"
+    "$windows_tar" -xf "$archive_path" -C "$dest_dir"
+    return
+  fi
+
   tar -xf "$archive_path" -C "$dest_dir"
 }
 
