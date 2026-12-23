@@ -7,6 +7,7 @@
 ### 変更点
 
 - X-T6の撮って出しJPG・RAFとLightroomの書き出しJPG（仮想コピーを含む）で、`FORTE CHROME` を認識し、`{film_sim}` を `FORTE-CHROME` としてファイル名に反映
+- 配布が取り下げられた `serde` 関連3パッケージを `1.0.230` に更新
 
 ## v0.5.8 (2026-12-07)
 
