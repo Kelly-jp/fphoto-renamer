@@ -236,11 +236,12 @@ Playwrightで `crates/gui/dist` をHTTP配信し、画面操作・入力検証�
 
 ### CI・配布とライセンス
 
-- [Build Installers](.github/workflows/installer.yml): macOS `.dmg`・Windows `.msi` と各OSのCLIを生成します。
+- [Build Installers](.github/workflows/installer.yml): macOS `.dmg`・Windows `.msi` と各OSのCLIを生成します。手動実行では成果物と `SHA256SUMS` を生成するだけで、リリースは作成しません。
+- 新しい安定版を配布する場合は、CargoとTauriの製品バージョンを一致させ、リポジトリ所有者が、現在のCIを含む検証済みのmainの最新コミットに `v<バージョン>` タグを作成します。古いワークフローが残っている過去のコミットには新しいリリースタグを作成しないでください。CIが通り、成果物のチェックサムを確認した後、GitHubにリリースの下書きが作成されます。内容と4つの配布ファイル、`SHA256SUMS` の計5ファイルを確認してから手動で公開してください。同じタグのリリースまたは下書きがある場合は停止します。途中で失敗して下書きが残った場合も、再実行の前に下書きの状態を手動で確認し、既存の公開版・下書き・配布物は自動で変更しないでください。
 - [Build CLI](.github/workflows/cli-build.yml): macOS・WindowsのCLIを生成します。両ワークフローのCLI artifact名は `cli-macOS` / `cli-Windows` です。
 - Release作成・依存関係の監査ジョブはUbuntu上で実行します。Linux向けアプリのビルドは行いません。
 - CIでは[deny.toml](deny.toml)で配布対象（Intel Mac・Apple Silicon・Windows x64）を指定し、`cargo deny --locked check advisories`で脆弱性・メンテナンス停止を検査します。ローカルではcargo-denyをインストールして同じコマンドを実行できます。
 - `Cargo.lock`にはTauriのLinux／BSD向けGTK関連依存も含まれますが、配布対象のビルドでは使われず、上記の監査対象にも含まれません。`glib`（RUSTSEC-2024-0429）と`proc-macro-error`（RUSTSEC-2024-0370）の指摘は残っており、修正済みという意味ではありません。個別のアドバイザリを無視する設定は設けていないため、今後サポート対象の依存経路に入れば検出されます。
 - macOSの `.app`・`.dmg`・CLIはad-hoc署名し、CIで署名状態を検証します。
-- インストーラ用ExifToolは [prepare_bundled_exiftool.sh](scripts/prepare_bundled_exiftool.sh) で `crates/gui/src-tauri/resources/bin/<os>/` に配置します。実体は生成物として扱い、Gitには含めません。
+- インストーラ用ExifToolは [prepare_bundled_exiftool.sh](scripts/prepare_bundled_exiftool.sh) で `crates/gui/src-tauri/resources/bin/<os>/` に配置します。指定バージョンの配布元公開SHA-256を検証してから展開します。実体は生成物として扱い、Gitには含めません。ExifToolを更新するときは配布元の公開チェックサムを確認し、スクリプトの対象バージョンと両OSのハッシュを更新してください。
 - ExifToolを同梱する場合は、[ライセンス文書](crates/gui/src-tauri/resources/LICENSES/EXIFTOOL_LICENSE.txt) も更新・同梱してください。[verify_exiftool_license.sh](scripts/verify_exiftool_license.sh) で実体とライセンス文書の両方を検証します。

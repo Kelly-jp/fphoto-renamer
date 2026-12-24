@@ -7,10 +7,51 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  validate-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      commit: ${{ steps.metadata.outputs.commit }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate build version and release tag
+        id: metadata
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_EVENT: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_EVENT" == push ]]; then
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            version="$(python3 scripts/validate_release.py --tag "$RELEASE_TAG")"
+          else
+            version="$(python3 scripts/validate_release.py)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Test release security helpers
+        run: python3 -m unittest discover -s scripts/tests -v
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --locked
+          command: check advisories
+          rust-version: stable
+
   build-installer:
+    needs: validate-release
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     env:
       EXIFTOOL_VERSION: "13.70"
@@ -31,22 +72,31 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Verify Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
       - name: Install WiX Toolset (Windows)
         if: runner.os == 'Windows'
         shell: powershell
-        run: choco install wixtoolset --no-progress -y
+        run: choco install wixtoolset --version=3.14.1.20250415 --no-progress -y
 
       - name: Install tauri-cli
         shell: bash
-        run: cargo install tauri-cli --locked --version "^2.12.0"
+        run: cargo install tauri-cli --locked --version "=2.12.6"
 
       - name: Prepare bundled ExifTool
         shell: bash
@@ -67,7 +117,7 @@ jobs:
           cargo tauri build \
             --ci \
             --bundles app \
-            --config tauri.bundle.macos.adhoc.conf.json
+            --config tauri.bundle.macos.adhoc.conf.json -- --locked
 
       - name: Verify macOS app bundle signature
         if: runner.os == 'macOS'
@@ -85,7 +135,7 @@ jobs:
           cargo tauri build \
             --ci \
             --bundles dmg \
-            --config tauri.bundle.macos.adhoc.conf.json
+            --config tauri.bundle.macos.adhoc.conf.json -- --locked
 
       - name: Build Windows installer
         if: runner.os == 'Windows'
@@ -97,7 +147,7 @@ jobs:
           cargo tauri build \
             --ci \
             --bundles "${{ matrix.bundle }}" \
-            --config "${CONFIG_JSON}"
+            --config "${CONFIG_JSON}" -- --locked
 
       - name: Collect installer artifacts
         shell: bash
@@ -130,13 +180,15 @@ jobs:
           bash scripts/macos_codesign_report.sh artifacts/*.dmg
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact_name }}
           path: artifacts/*.${{ matrix.ext }}
           if-no-files-found: error
 
   build-cli:
+    needs: validate-release
+    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -149,13 +201,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: "Build CLI (release: Windows)"
         if: runner.os == 'Windows'
@@ -203,25 +254,26 @@ jobs:
           Copy-Item "target/release/fphoto-renamer-cli.exe" "artifacts/fphoto-renamer-cli-windows-x86_64.exe"
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact_name }}
           path: artifacts/*
           if-no-files-found: error
 
-  create-release:
-    needs: [build-installer, build-cli]
+  prepare-release-assets:
+    needs: [validate-release, build-installer, build-cli]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Download installer artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: installer-*
           path: downloaded/installer-zips
           skip-decompress: true
 
       - name: Download CLI artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: cli-*
           path: downloaded/cli-zips
@@ -245,22 +297,132 @@ jobs:
             done
           done
 
-      - name: Prepare release assets
+      - name: Prepare release assets and checksums
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
-
-          cp downloaded/installer/installer-macos-dmg/*.dmg release-assets/
-          cp downloaded/installer/installer-windows-msi/*.msi release-assets/
-          cp downloaded/cli/cli-macOS/fphoto-renamer-cli-macos-universal.tar.gz release-assets/
-          cp downloaded/cli/cli-Windows/fphoto-renamer-cli-windows-x86_64.exe release-assets/
-
-          ls -la release-assets
-
-      - name: Create GitHub Release and upload assets
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+          sources=(
+            "downloaded/installer/installer-macos-dmg/fphoto-renamer_${RELEASE_VERSION}_aarch64.dmg"
+            "downloaded/installer/installer-windows-msi/fphoto-renamer_${RELEASE_VERSION}_x64_en-US.msi"
+            "downloaded/cli/cli-macOS/fphoto-renamer-cli-macos-universal.tar.gz"
+            "downloaded/cli/cli-Windows/fphoto-renamer-cli-windows-x86_64.exe"
+          )
+          for source in "${sources[@]}"; do
+            if [[ ! -f "$source" || -L "$source" || ! -s "$source" ]]; then
+              echo "Missing or invalid release asset: $source" >&2
+              exit 1
+            fi
+            cp "$source" release-assets/
+          done
+          cd release-assets
+          sha256sum -- *.dmg *.msi *.tar.gz *.exe > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          files: release-assets/*
-          generate_release_notes: true
+          name: verified-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  create-release:
+    # A manual dispatch, including one on an existing tag, never creates a release.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-release, prepare-release-assets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-release-assets
+          path: verified-release-zips
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Extract verified release archive
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import os
+          import shutil
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          expected = {
+              f"fphoto-renamer_{version}_aarch64.dmg",
+              f"fphoto-renamer_{version}_x64_en-US.msi",
+              "fphoto-renamer-cli-macos-universal.tar.gz",
+              "fphoto-renamer-cli-windows-x86_64.exe",
+              "SHA256SUMS",
+          }
+          archives = list(Path("verified-release-zips").iterdir())
+          if len(archives) != 1 or not archives[0].is_file() or archives[0].is_symlink():
+              raise SystemExit("Expected exactly one release artifact archive")
+          with zipfile.ZipFile(archives[0]) as archive:
+              members = archive.infolist()
+              if len(members) != len(expected) or {member.filename for member in members} != expected:
+                  raise SystemExit("Unexpected files in release artifact archive")
+              destination = Path("release-assets")
+              destination.mkdir()
+              for member in members:
+                  if member.is_dir() or member.file_size == 0:
+                      raise SystemExit(f"Invalid release asset: {member.filename}")
+                  # Copy bytes to a fixed filename; do not honor archive path or link metadata.
+                  with archive.open(member) as source, (destination / member.filename).open("xb") as output:
+                      shutil.copyfileobj(source, output)
+          PYTHON
+      - name: Verify release assets
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          files=(*)
+          if [[ "${#files[@]}" -ne 5 ]]; then
+            echo "Expected four release assets and SHA256SUMS" >&2
+            exit 1
+          fi
+          for file in "fphoto-renamer_${RELEASE_VERSION}_aarch64.dmg" \
+                      "fphoto-renamer_${RELEASE_VERSION}_x64_en-US.msi" \
+                      fphoto-renamer-cli-macos-universal.tar.gz \
+                      fphoto-renamer-cli-windows-x86_64.exe SHA256SUMS; do
+            if [[ ! -f "$file" || -L "$file" || ! -s "$file" ]]; then
+              echo "Missing or invalid release asset: $file" >&2
+              exit 1
+            fi
+          done
+          cmp SHA256SUMS <(sha256sum -- *.dmg *.msi *.tar.gz *.exe)
+          sha256sum --check --strict SHA256SUMS
+      - name: Create a draft without replacing an existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)"
+          if [[ "$actual_commit" != "$RELEASE_COMMIT" ]]; then
+            echo "Release tag no longer points to the verified commit" >&2
+            exit 1
+          fi
+          # gh release create --draft alone does not reject every existing draft.
+          # Include all pages and drafts. Any API or JSON error must prevent creation.
+          if ! gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -e --arg tag "$RELEASE_TAG" 'type == "array" and length > 0 and all(.[]; type == "array") and all(.[][]; type == "object" and (.tag_name | type == "string") and .tag_name != $tag)' >/dev/null; then
+            echo "Existing release/draft or unable to verify that the tag has no release" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --draft --verify-tag \
+            --title "fphoto-renamer $RELEASE_TAG" --generate-notes release-assets/*
