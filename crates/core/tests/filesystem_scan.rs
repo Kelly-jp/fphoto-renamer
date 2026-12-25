@@ -183,6 +183,21 @@ impl Drop for DenyAccess {
 }
 
 #[cfg(any(unix, windows))]
+fn assert_directory_listing_denied(path: &Path) {
+    // read_dir may open successfully even if fetching entries later fails.
+    // Exercise the full listing, and require a real OS permission error.
+    let result =
+        fs::read_dir(path).and_then(|mut entries| entries.try_for_each(|entry| entry.map(|_| ())));
+    let error = result.expect_err("fixture must really deny directory enumeration");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::PermissionDenied,
+        "{}: {error}",
+        path.display()
+    );
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn denied_raw_or_jpg_directory_aborts_and_retry_recovers() {
     let tmp = tempdir().unwrap();
@@ -194,11 +209,7 @@ fn denied_raw_or_jpg_directory_aborts_and_retry_recovers() {
     for (path, role) in [(jpg.join("denied"), "JPG"), (raw.join("denied"), "RAW")] {
         {
             let _deny = DenyAccess::new(&path);
-            assert_eq!(
-                fs::read_dir(&path).unwrap_err().kind(),
-                ErrorKind::PermissionDenied,
-                "fixture must really deny listing"
-            );
+            assert_directory_listing_denied(&path);
             let error = generate_plan(&opts).unwrap_err();
             let message = format!("{error:#}");
             assert!(message.contains(role), "{message}");
@@ -237,10 +248,7 @@ fn denied_raw_root_and_matched_xmp_are_errors_in_non_recursive_and_multi_file_mo
     let jpg_files = [jpg.join("A.JPG"), jpg2.join("B.JPG")];
     {
         let _deny = DenyAccess::new(&raw);
-        assert_eq!(
-            fs::read_dir(&raw).unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
+        assert_directory_listing_denied(&raw);
         assert!(format!("{:#}", generate_plan(&opts).unwrap_err()).contains("RAW"));
         assert!(generate_plan_for_jpg_files(&opts, &jpg_files).is_err());
     }
@@ -276,10 +284,7 @@ fn skipped_hidden_jpg_directory_does_not_require_access() {
     write(&jpg.join(".hidden").join("B.JPG"), "synthetic");
     let path = jpg.join(".hidden");
     let _deny = DenyAccess::new(&path);
-    assert_eq!(
-        fs::read_dir(&path).unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+    assert_directory_listing_denied(&path);
     let mut opts = options(&jpg, &raw, true);
     assert_eq!(generate_plan(&opts).unwrap().candidates.len(), 1);
     opts.include_hidden = true;
@@ -340,19 +345,13 @@ fn unrelated_raw_branch_and_nonrecursive_jpg_child_are_not_explored() {
     write(&raw.join("unrelated").join("B.xmp"), XMP);
     let unrelated = raw.join("unrelated");
     let _deny_raw = DenyAccess::new(&unrelated);
-    assert_eq!(
-        fs::read_dir(&unrelated).unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+    assert_directory_listing_denied(&unrelated);
     let mut opts = options(&jpg, &raw, true);
     let plan = generate_plan(&opts).unwrap();
     assert_eq!(plan.candidates.len(), 2);
     let jpg_child = jpg.join("included");
     let _deny_jpg = DenyAccess::new(&jpg_child);
-    assert_eq!(
-        fs::read_dir(&jpg_child).unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+    assert_directory_listing_denied(&jpg_child);
     opts.recursive = false;
     assert_eq!(generate_plan(&opts).unwrap().candidates.len(), 1);
     opts.recursive = true;
