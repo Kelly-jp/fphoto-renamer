@@ -442,6 +442,25 @@ fn directory_junctions_are_not_followed() {
     fs::remove_dir(&link).unwrap();
     assert_eq!(plan.unwrap().candidates.len(), 1);
     assert!(outside.join("OUT.JPG").is_file());
+
+    // A junction explicitly selected as the input root is intentional.
+    let alias = tmp.path().join("selected-junction");
+    let result = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias)
+        .arg(&jpg)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "create selected root junction: {:?}",
+        result
+    );
+    let selected = generate_plan(&options(&alias, &raw, true));
+    fs::remove_dir(&alias).unwrap();
+    let selected = selected.unwrap();
+    assert_eq!(selected.candidates.len(), 1);
+    assert_eq!(selected.candidates[0].source_label, "xmp");
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

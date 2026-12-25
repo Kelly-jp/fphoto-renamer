@@ -18,9 +18,10 @@ pub(crate) struct ScanRoot {
     observed: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
 }
 
-// Unix has stable device/inode fields. On Windows, stable std exposes
-// creation time but not a stable handle-relative file ID; this is a
-// best-effort replacement signal, not a security boundary.
+// Snapshot identity is a best-effort replacement signal, not an atomic
+// security boundary. Windows CreationTime alone is insufficient: NTFS can
+// preserve it when a name is reused. Use handle-based volume/file indices
+// as well (the 64-bit index is not guaranteed unique on every filesystem).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     #[cfg(unix)]
@@ -28,23 +29,88 @@ struct Stamp {
     #[cfg(unix)]
     inode: u64,
     #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(windows)]
     creation_time: u64,
     file_size: Option<u64>,
     file_modified: Option<std::time::SystemTime>,
 }
 
 impl Stamp {
-    fn from_metadata(metadata: &Metadata) -> Self {
-        #[cfg(unix)]
+    #[cfg(unix)]
+    fn from_path(_path: &Path, metadata: &Metadata, _follow_final_link: bool) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
-        Self {
-            #[cfg(unix)]
+        Ok(Self {
             device: metadata.dev(),
-            #[cfg(unix)]
             inode: metadata.ino(),
-            #[cfg(windows)]
+            file_size: metadata.is_file().then_some(metadata.len()),
+            file_modified: if metadata.is_file() {
+                metadata.modified().ok()
+            } else {
+                None
+            },
+        })
+    }
+
+    #[cfg(unix)]
+    fn from_file(path: &Path, _file: &File, metadata: &Metadata) -> Result<Self> {
+        Self::from_path(path, metadata, false)
+    }
+
+    #[cfg(windows)]
+    fn from_path(path: &Path, metadata: &Metadata, follow_final_link: bool) -> Result<Self> {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        // CreateFile may open a directory with BACKUP_SEMANTICS; no privileges
+        // are enabled. Zero desired access requests metadata only. Sharing
+        // does not block readers/writers/renames. Do not follow a discovered
+        // final reparse point; the explicitly chosen root is the exception.
+        const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let custom_flags = FILE_FLAG_BACKUP_SEMANTICS
+            | if follow_final_link {
+                0
+            } else {
+                FILE_FLAG_OPEN_REPARSE_POINT
+            };
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ_WRITE_DELETE)
+            .custom_flags(custom_flags)
+            .open(path)
+            .with_context(|| {
+                format!("ファイル識別情報を取得できませんでした: {}", path.display())
+            })?;
+        Self::from_file(path, &file, metadata)
+    }
+
+    #[cfg(windows)]
+    fn from_file(path: &Path, file: &File, metadata: &Metadata) -> Result<Self> {
+        use std::os::windows::fs::MetadataExt;
+        let info = winapi_util::file::information(file).with_context(|| {
+            format!("ファイル識別情報を取得できませんでした: {}", path.display())
+        })?;
+        // Do not silently fall back to creation time if the filesystem only
+        // returned partial information or the path changed during opening.
+        if info.file_index() == 0
+            || (info.file_attributes() & 0x400) != u64::from(metadata.file_attributes() & 0x400)
+            || (info.file_attributes() & 0x10 != 0) != metadata.is_dir()
+            || (metadata.is_file() && info.file_size() != metadata.len())
+            || info
+                .creation_time()
+                .is_some_and(|time| time != metadata.creation_time())
+        {
+            bail!(
+                "ファイル識別情報が不完全か、探索中に変更されました: {}",
+                path.display()
+            );
+        }
+        Ok(Self {
+            volume: info.volume_serial_number(),
+            file_index: info.file_index(),
             creation_time: metadata.creation_time(),
             file_size: metadata.is_file().then_some(metadata.len()),
             file_modified: if metadata.is_file() {
@@ -52,7 +118,7 @@ impl Stamp {
             } else {
                 None
             },
-        }
+        })
     }
 }
 
@@ -98,7 +164,7 @@ impl ScanRoot {
         Ok(Self {
             path: path.to_path_buf(),
             canonical,
-            root_stamp: Stamp::from_metadata(&metadata),
+            root_stamp: Stamp::from_path(actual, &metadata, true)?,
             observed: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -118,7 +184,9 @@ impl ScanRoot {
                 self.path.display()
             )
         })?;
-        if !metadata.is_dir() || Stamp::from_metadata(&metadata) != self.root_stamp {
+        if !metadata.is_dir()
+            || Stamp::from_path(self.actual_path(), &metadata, true)? != self.root_stamp
+        {
             bail!(
                 "{label}フォルダの参照先が変わりました: {}",
                 self.path.display()
@@ -185,7 +253,10 @@ impl ScanRoot {
         self.relative(path)?;
         let metadata = self.entry_metadata(path, false, label)?;
         self.verify_stamp(
-            vec![(path.to_path_buf(), Stamp::from_metadata(&metadata))],
+            vec![(
+                path.to_path_buf(),
+                Stamp::from_path(path, &metadata, false)?,
+            )],
             label,
         )
     }
@@ -201,7 +272,10 @@ impl ScanRoot {
             self.check_entry(path, true, label)?;
         }
         self.verify_stamp(
-            vec![(path.to_path_buf(), Stamp::from_metadata(&metadata))],
+            vec![(
+                path.to_path_buf(),
+                Stamp::from_path(path, &metadata, false)?,
+            )],
             label,
         )
     }
@@ -220,7 +294,7 @@ impl ScanRoot {
         };
         for (path, stamp) in directories {
             let metadata = self.entry_metadata(&path, true, label)?;
-            if Stamp::from_metadata(&metadata) != stamp {
+            if Stamp::from_path(&path, &metadata, false)? != stamp {
                 bail!(
                     "{label}フォルダが探索中に変更されました: {}",
                     path.display()
@@ -248,14 +322,17 @@ impl ScanRoot {
                 .get(&current)
                 .cloned();
             match (previous, fs::symlink_metadata(&current)) {
-                (Some(previous), Ok(metadata))
-                    if metadata.is_dir()
-                        && !is_link(&metadata)
-                        && Stamp::from_metadata(&metadata) == previous => {}
-                (Some(_), Ok(_)) => bail!(
-                    "{label}フォルダが探索中に変更されました: {}",
-                    current.display()
-                ),
+                (Some(previous), Ok(metadata)) => {
+                    if !metadata.is_dir()
+                        || is_link(&metadata)
+                        || Stamp::from_path(&current, &metadata, false)? != previous
+                    {
+                        bail!(
+                            "{label}フォルダが探索中に変更されました: {}",
+                            current.display()
+                        );
+                    }
+                }
                 (Some(_), Err(err)) => {
                     return Err(err).with_context(|| {
                         format!(
@@ -340,7 +417,11 @@ impl ScanRoot {
     // could have been replaced by a link even to another directory in this root.
     // Snapshots detect ordinary replacements; the path-based EXIF/rename APIs
     // are still not an atomic defence against concurrently changing trees.
-    pub fn check_entry(&self, path: &Path, directory: bool, label: &str) -> Result<Metadata> {
+    pub fn check_entry(&self, path: &Path, directory: bool, label: &str) -> Result<()> {
+        self.check_entry_stamp(path, directory, label).map(|_| ())
+    }
+
+    fn check_entry_stamp(&self, path: &Path, directory: bool, label: &str) -> Result<Stamp> {
         self.ensure_identity(label)?;
         let relative = self.relative(path)?;
         let mut observed = Vec::new();
@@ -360,7 +441,10 @@ impl ScanRoot {
                         ancestor.display()
                     );
                 }
-                observed.push((ancestor.clone(), Stamp::from_metadata(&metadata)));
+                observed.push((
+                    ancestor.clone(),
+                    Stamp::from_path(&ancestor, &metadata, false)?,
+                ));
             }
         }
         let metadata = self.entry_metadata(path, directory, label)?;
@@ -372,19 +456,20 @@ impl ScanRoot {
                 path.display()
             );
         }
-        observed.push((path.to_path_buf(), Stamp::from_metadata(&metadata)));
+        let stamp = Stamp::from_path(path, &metadata, false)?;
+        observed.push((path.to_path_buf(), stamp.clone()));
         self.verify_stamp(observed, label)?;
-        Ok(metadata)
+        Ok(stamp)
     }
 
     pub fn open_file(&self, path: &Path, label: &str) -> Result<File> {
-        let before = self.check_entry(path, false, label)?;
+        let before = self.check_entry_stamp(path, false, label)?;
         let file = File::open(path)
             .with_context(|| format!("{label}を開けませんでした: {}", path.display()))?;
         let metadata = file
             .metadata()
             .with_context(|| format!("{label}を確認できませんでした: {}", path.display()))?;
-        if !metadata.is_file() || Stamp::from_metadata(&before) != Stamp::from_metadata(&metadata) {
+        if !metadata.is_file() || before != Stamp::from_file(path, &file, &metadata)? {
             bail!("{label}が探索中に変更されました: {}", path.display());
         }
         Ok(file)
