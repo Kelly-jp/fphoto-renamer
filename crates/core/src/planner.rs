@@ -1,10 +1,11 @@
 use crate::exif_reader::read_exif_metadata;
-use crate::matcher::{build_raw_match_index, find_matching_raw, find_matching_xmp, RawMatchIndex};
+use crate::matcher::{build_raw_match_index, RawMatchIndex};
 use crate::metadata::{MetadataSource, PartialMetadata, PhotoMetadata};
 use crate::sanitize::{
     apply_exclusions, cleanup_filename, normalize_spaces_to_underscore, sanitize_filename,
     truncate_filename_if_needed,
 };
+use crate::scan::{walk_files, ScanEntry, ScanRoot};
 use crate::template::{parse_template, render_template_with_options, TemplatePart};
 use crate::xmp_reader::read_xmp_metadata;
 use crate::DEFAULT_TEMPLATE;
@@ -14,8 +15,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 pub struct PlanOptions {
@@ -103,7 +104,6 @@ struct ResolvedMetadata {
 }
 
 struct PrepareContext<'a> {
-    recursive: bool,
     parts: &'a [TemplatePart],
     dedupe_same_maker: bool,
     exclusions: &'a [String],
@@ -120,7 +120,7 @@ struct MatchIndexKey {
 #[derive(Debug, Clone)]
 struct PreparedInput {
     jpg_path: PathBuf,
-    jpg_root: PathBuf,
+    jpg_root: ScanRoot,
     raw_root: Option<PathBuf>,
     raw_match_key: Option<MatchIndexKey>,
 }
@@ -130,7 +130,7 @@ struct ResolvedJpgInput {
     jpg_root: PathBuf,
     jpg_roots: Vec<PathBuf>,
     jpg_files: Vec<PathBuf>,
-    jpg_root_by_file: HashMap<PathBuf, PathBuf>,
+    jpg_root_by_file: HashMap<PathBuf, ScanRoot>,
 }
 
 pub fn generate_plan(options: &PlanOptions) -> Result<RenamePlan> {
@@ -161,14 +161,8 @@ pub fn generate_plan_for_jpg_files(
 
 fn validate_raw_input(raw_input: Option<&PathBuf>) -> Result<()> {
     if let Some(raw_input) = raw_input {
-        if !raw_input.exists() {
-            anyhow::bail!("RAWフォルダが存在しません: {}", raw_input.display());
-        }
-        if !raw_input.is_dir() {
-            anyhow::bail!("RAWフォルダではありません: {}", raw_input.display());
-        }
+        ScanRoot::new(raw_input, "RAW")?;
     }
-
     Ok(())
 }
 
@@ -186,41 +180,44 @@ fn generate_plan_with_resolved_jpg_input(
                 .jpg_root_by_file
                 .get(jpg_path)
                 .cloned()
-                .unwrap_or_else(|| resolved_jpg_input.jpg_root.clone());
+                .context("JPG探索ルートが特定できませんでした")?;
             let raw_root_for_file = resolve_raw_root_for_file(
                 options.raw_input.as_ref(),
                 options.raw_from_jpg_parent_when_missing,
-                &jpg_root_for_file,
+                &jpg_root_for_file.path,
             );
-            PreparedInput {
+            Ok(PreparedInput {
                 jpg_path: jpg_path.clone(),
                 jpg_root: jpg_root_for_file,
                 raw_root: raw_root_for_file,
                 raw_match_key: None,
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
+    let mut prepared_inputs = prepared_inputs;
+    let mut grouped_paths = HashMap::<MatchIndexKey, Vec<PathBuf>>::new();
+    for prepared_input in &mut prepared_inputs {
+        if let Some(raw_root_for_file) = prepared_input.raw_root.as_ref() {
+            let key = MatchIndexKey {
+                jpg_root: prepared_input.jpg_root.path.clone(),
+                raw_root: raw_root_for_file.clone(),
+            };
+            grouped_paths
+                .entry(key.clone())
+                .or_default()
+                .push(prepared_input.jpg_path.clone());
+            prepared_input.raw_match_key = Some(key);
+        }
+    }
     let mut raw_match_indexes = HashMap::<MatchIndexKey, RawMatchIndex>::new();
-    let prepared_inputs = prepared_inputs
-        .into_iter()
-        .map(|mut prepared_input| {
-            if let Some(raw_root_for_file) = prepared_input.raw_root.as_ref() {
-                let key = MatchIndexKey {
-                    jpg_root: prepared_input.jpg_root.clone(),
-                    raw_root: raw_root_for_file.clone(),
-                };
-                raw_match_indexes.entry(key.clone()).or_insert_with(|| {
-                    build_raw_match_index(&key.jpg_root, &key.raw_root, options.recursive)
-                });
-                prepared_input.raw_match_key = Some(key);
-            }
-            prepared_input
-        })
-        .collect::<Vec<_>>();
+    for (key, jpg_paths) in grouped_paths {
+        let index =
+            build_raw_match_index(&key.jpg_root, &key.raw_root, options.recursive, &jpg_paths)?;
+        raw_match_indexes.insert(key, index);
+    }
 
     let prepare_context = PrepareContext {
-        recursive: options.recursive,
         parts: &parts,
         dedupe_same_maker: options.dedupe_same_maker,
         exclusions: &options.exclusions,
@@ -279,17 +276,23 @@ fn prepare_candidate(
     context: &PrepareContext<'_>,
     prepared_input: &PreparedInput,
 ) -> Result<PreparedCandidate> {
-    let raw_match_index = prepared_input
-        .raw_match_key
-        .as_ref()
-        .and_then(|key| context.raw_match_indexes.get(key));
+    let raw_match_index = match prepared_input.raw_match_key.as_ref() {
+        Some(key) => Some(
+            context
+                .raw_match_indexes
+                .get(key)
+                .context("RAW探索インデックスがありません")?,
+        ),
+        None => None,
+    };
     let resolved = resolve_metadata(
         &prepared_input.jpg_root,
-        prepared_input.raw_root.as_deref(),
         raw_match_index,
         &prepared_input.jpg_path,
-        context.recursive,
     )?;
+    prepared_input
+        .jpg_root
+        .check_entry(&prepared_input.jpg_path, false, "JPGファイル")?;
     let rendered =
         render_template_with_options(context.parts, &resolved.metadata, context.dedupe_same_maker);
     let excluded = apply_exclusions(rendered, context.exclusions);
@@ -320,15 +323,26 @@ fn resolve_jpg_input(
     include_hidden: bool,
     stats: &mut RenameStats,
 ) -> Result<ResolvedJpgInput> {
-    if !jpg_input.exists() {
-        anyhow::bail!("JPGフォルダが存在しません: {}", jpg_input.display());
-    }
+    let metadata = match fs::metadata(jpg_input) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            anyhow::bail!(
+                "JPGフォルダまたはファイルが存在しません: {}",
+                jpg_input.display()
+            );
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("JPG入力を確認できませんでした: {}", jpg_input.display()))
+        }
+    };
 
-    if jpg_input.is_dir() {
-        let jpg_files = collect_jpg_files(jpg_input, recursive, include_hidden, stats)?;
+    if metadata.is_dir() {
+        let root = ScanRoot::new(jpg_input, "JPG")?;
+        let jpg_files = collect_jpg_files(&root, recursive, include_hidden, stats)?;
         let jpg_root_by_file = jpg_files
             .iter()
-            .map(|jpg_file| (jpg_file.clone(), jpg_input.to_path_buf()))
+            .map(|jpg_file| (jpg_file.clone(), root.clone()))
             .collect::<HashMap<_, _>>();
         return Ok(ResolvedJpgInput {
             jpg_root: jpg_input.to_path_buf(),
@@ -338,7 +352,7 @@ fn resolve_jpg_input(
         });
     }
 
-    if !jpg_input.is_file() {
+    if !metadata.is_file() {
         anyhow::bail!(
             "JPGフォルダまたはJPGファイルではありません: {}",
             jpg_input.display()
@@ -359,8 +373,10 @@ fn resolve_jpg_input(
     stats.jpg_files = 1;
 
     let jpg_path = jpg_input.to_path_buf();
-    let mut jpg_root_by_file = HashMap::<PathBuf, PathBuf>::new();
-    jpg_root_by_file.insert(jpg_path.clone(), jpg_root.to_path_buf());
+    let mut jpg_root_by_file = HashMap::<PathBuf, ScanRoot>::new();
+    let root = ScanRoot::new(jpg_root, "JPG")?;
+    root.check_entry(&jpg_path, false, "JPGファイル")?;
+    jpg_root_by_file.insert(jpg_path.clone(), root);
 
     Ok(ResolvedJpgInput {
         jpg_root: jpg_root.to_path_buf(),
@@ -389,13 +405,21 @@ fn resolve_explicit_jpg_files(
     let mut resolved_root_canonicals = Vec::<PathBuf>::new();
     let mut resolved_files = Vec::<PathBuf>::with_capacity(unique_files.len());
     let mut resolved_jpg_roots = Vec::<PathBuf>::new();
-    let mut jpg_root_by_file = HashMap::<PathBuf, PathBuf>::new();
+    let mut jpg_root_by_file = HashMap::<PathBuf, ScanRoot>::new();
 
     for jpg_file in unique_files {
-        if !jpg_file.exists() {
-            anyhow::bail!("JPGファイルが存在しません: {}", jpg_file.display());
-        }
-        if !jpg_file.is_file() {
+        let metadata = match fs::symlink_metadata(&jpg_file) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                anyhow::bail!("JPGファイルが存在しません: {}", jpg_file.display());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("JPGファイルを確認できませんでした: {}", jpg_file.display())
+                })
+            }
+        };
+        if !metadata.is_file() {
             anyhow::bail!("JPGファイルではありません: {}", jpg_file.display());
         }
         if !is_jpg(&jpg_file) {
@@ -408,17 +432,13 @@ fn resolve_explicit_jpg_files(
                 jpg_file.display()
             )
         })?;
-        let parent_canonical = fs::canonicalize(parent).with_context(|| {
-            format!(
-                "JPGファイルの親フォルダを解決できませんでした: {}",
-                parent.display()
-            )
-        })?;
-        if !resolved_root_canonicals.contains(&parent_canonical) {
-            resolved_root_canonicals.push(parent_canonical);
+        let root = ScanRoot::new(parent, "JPG")?;
+        root.check_entry(&jpg_file, false, "JPGファイル")?;
+        if !resolved_root_canonicals.contains(&root.canonical) {
+            resolved_root_canonicals.push(root.canonical.clone());
             resolved_jpg_roots.push(parent.to_path_buf());
         }
-        jpg_root_by_file.insert(jpg_file.clone(), parent.to_path_buf());
+        jpg_root_by_file.insert(jpg_file.clone(), root);
 
         stats.scanned_files += 1;
         stats.jpg_files += 1;
@@ -503,76 +523,58 @@ pub fn render_preview_sample(
 }
 
 fn collect_jpg_files(
-    root: &Path,
+    root: &ScanRoot,
     recursive: bool,
     include_hidden: bool,
     stats: &mut RenameStats,
 ) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-
-    if recursive {
-        let mut walker = WalkDir::new(root).sort_by_file_name().into_iter();
-        while let Some(entry) = walker.next() {
-            let entry =
-                entry.with_context(|| format!("フォルダ走査に失敗しました: {}", root.display()))?;
-            let path = entry.path();
-            if path.is_dir() {
-                if entry.depth() > 0 && !include_hidden && is_hidden(path) {
-                    stats.skipped_hidden += 1;
-                    walker.skip_current_dir();
+    walk_files(
+        root,
+        recursive,
+        include_hidden,
+        "JPG",
+        |_| Ok(true),
+        |entry| {
+            match entry {
+                ScanEntry::Hidden => stats.skipped_hidden += 1,
+                ScanEntry::File(path) => {
+                    stats.scanned_files += 1;
+                    if is_jpg(path) {
+                        root.record_file(path, "JPGファイル")?;
+                        stats.jpg_files += 1;
+                        out.push(path.to_path_buf());
+                    } else {
+                        stats.skipped_non_jpg += 1;
+                    }
                 }
-                continue;
             }
-            if is_hidden(path) && !include_hidden {
-                stats.skipped_hidden += 1;
-                continue;
-            }
-            stats.scanned_files += 1;
-
-            if is_jpg(path) {
-                stats.jpg_files += 1;
-                out.push(path.to_path_buf());
-            } else {
-                stats.skipped_non_jpg += 1;
-            }
-        }
-    } else {
-        for entry in fs::read_dir(root)
-            .with_context(|| format!("フォルダを読めませんでした: {}", root.display()))?
-        {
-            let entry =
-                entry.with_context(|| format!("エントリ読み取り失敗: {}", root.display()))?;
-            let path = entry.path();
-            if path.is_dir() {
-                continue;
-            }
-            if is_hidden(&path) && !include_hidden {
-                stats.skipped_hidden += 1;
-                continue;
-            }
-            stats.scanned_files += 1;
-            if is_jpg(&path) {
-                stats.jpg_files += 1;
-                out.push(path);
-            } else {
-                stats.skipped_non_jpg += 1;
-            }
-        }
-    }
-
+            Ok(())
+        },
+    )?;
     out.sort();
-
     Ok(out)
 }
 
 fn resolve_metadata(
-    jpg_root: &Path,
-    raw_root: Option<&Path>,
+    jpg_root: &ScanRoot,
     raw_match_index: Option<&RawMatchIndex>,
     jpg_path: &Path,
-    recursive: bool,
 ) -> Result<ResolvedMetadata> {
-    let fallback_date = file_modified_to_local(jpg_path).unwrap_or_else(ZonedDateTime::now);
+    let jpg_file = jpg_root.open_file(jpg_path, "JPGファイル")?;
+    let fallback_date = jpg_file
+        .metadata()
+        .with_context(|| {
+            format!(
+                "JPGファイルの情報を確認できませんでした: {}",
+                jpg_path.display()
+            )
+        })?
+        .modified()
+        .ok()
+        .and_then(|time| ZonedDateTime::try_from(time).ok())
+        .unwrap_or_else(ZonedDateTime::now);
+    drop(jpg_file);
     let original_name = jpg_path
         .file_stem()
         .map(|v| v.to_string_lossy().to_string())
@@ -580,40 +582,38 @@ fn resolve_metadata(
     let mut jpg_exif_meta_cache: Option<PartialMetadata> = None;
     let mut jpg_exif_loaded = false;
 
-    let mut load_jpg_exif_meta = || {
+    let mut load_jpg_exif_meta = || -> Result<()> {
         if !jpg_exif_loaded {
-            jpg_exif_meta_cache = read_exif_metadata(jpg_path).ok();
+            jpg_exif_meta_cache = read_exif_metadata(jpg_path)?;
             jpg_exif_loaded = true;
         }
+        Ok(())
     };
 
-    if let Some(raw_root) = raw_root {
-        let (xmp_path, raw_path) = if let Some(index) = raw_match_index {
-            (index.find_xmp(jpg_path), index.find_raw(jpg_path))
-        } else {
-            (
-                find_matching_xmp(jpg_root, raw_root, jpg_path, recursive),
-                find_matching_raw(jpg_root, raw_root, jpg_path, recursive),
-            )
-        };
+    if let Some(index) = raw_match_index {
+        let (xmp_path, raw_path) = index.find_pair(jpg_path)?;
         let mut raw_exif_cache: Option<PartialMetadata> = None;
         let mut raw_exif_loaded = false;
-        let mut load_raw_exif_meta = || -> Option<PartialMetadata> {
+        let mut load_raw_exif_meta = || -> Result<Option<PartialMetadata>> {
             if !raw_exif_loaded {
-                raw_exif_cache = raw_path
-                    .as_ref()
-                    .and_then(|path| read_exif_metadata(path).ok());
+                if let Some(path) = raw_path.as_deref() {
+                    index.check_file_readable(path)?;
+                    raw_exif_cache = read_exif_metadata(path)?;
+                    index.check_file(path)?;
+                }
                 raw_exif_loaded = true;
             }
-            raw_exif_cache.clone()
+            Ok(raw_exif_cache.clone())
         };
 
         if let Some(xmp_path) = xmp_path {
-            match read_xmp_metadata(&xmp_path) {
+            let result = read_xmp_metadata(&xmp_path);
+            index.check_file(&xmp_path)?;
+            match result {
                 Ok(mut xmp_meta) => {
                     let mut source = MetadataSource::Xmp;
                     if metadata_has_missing_fields(&xmp_meta) {
-                        if let Some(raw) = load_raw_exif_meta().as_ref() {
+                        if let Some(raw) = load_raw_exif_meta()?.as_ref() {
                             let before = xmp_meta.clone();
                             xmp_meta.merge_missing_from(raw);
                             if metadata_changed(&before, &xmp_meta) {
@@ -623,7 +623,7 @@ fn resolve_metadata(
                     }
 
                     let merged = if metadata_has_missing_fields(&xmp_meta) {
-                        load_jpg_exif_meta();
+                        load_jpg_exif_meta()?;
                         merge_with_jpg_fallback(xmp_meta, jpg_exif_meta_cache.as_ref())
                     } else {
                         xmp_meta
@@ -635,10 +635,18 @@ fn resolve_metadata(
                         metadata,
                     });
                 }
-                Err(_) => {
-                    if let Some(raw) = load_raw_exif_meta() {
+                Err(err) => {
+                    // An invalid text encoding may fall back to EXIF, but an
+                    // inaccessible/disappeared XMP is an incomplete plan.
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() != ErrorKind::InvalidData)
+                    {
+                        return Err(err);
+                    }
+                    if let Some(raw) = load_raw_exif_meta()? {
                         let merged = if metadata_has_missing_fields(&raw) {
-                            load_jpg_exif_meta();
+                            load_jpg_exif_meta()?;
                             merge_with_jpg_fallback(raw, jpg_exif_meta_cache.as_ref())
                         } else {
                             raw
@@ -662,9 +670,9 @@ fn resolve_metadata(
             }
         }
 
-        if let Some(raw) = load_raw_exif_meta() {
+        if let Some(raw) = load_raw_exif_meta()? {
             let merged = if metadata_has_missing_fields(&raw) {
-                load_jpg_exif_meta();
+                load_jpg_exif_meta()?;
                 merge_with_jpg_fallback(raw, jpg_exif_meta_cache.as_ref())
             } else {
                 raw
@@ -683,7 +691,7 @@ fn resolve_metadata(
         }
     }
 
-    load_jpg_exif_meta();
+    load_jpg_exif_meta()?;
     let jpg_meta = jpg_exif_meta_cache.unwrap_or_default();
     let metadata = to_photo_metadata(
         jpg_meta,
@@ -766,7 +774,7 @@ fn resolve_collision(
         .context("親ディレクトリを取得できませんでした")?;
 
     let mut candidate = parent.join(format!("{}{}", base, extension));
-    if is_available(&candidate, original_path, planned_paths) {
+    if is_available(&candidate, original_path, planned_paths)? {
         planned_paths.insert(candidate.clone());
         return Ok(candidate);
     }
@@ -776,7 +784,7 @@ fn resolve_collision(
         let suffix = format!("_{:03}", n);
         let base = truncate_filename_if_needed(&(base.to_string() + &suffix), extension, max_len);
         candidate = parent.join(format!("{}{}", base, extension));
-        if is_available(&candidate, original_path, planned_paths) {
+        if is_available(&candidate, original_path, planned_paths)? {
             planned_paths.insert(candidate.clone());
             return Ok(candidate);
         }
@@ -794,14 +802,49 @@ fn merge_with_jpg_fallback(
     base
 }
 
-fn is_available(candidate: &Path, original_path: &Path, planned_paths: &HashSet<PathBuf>) -> bool {
+fn is_available(
+    candidate: &Path,
+    original_path: &Path,
+    planned_paths: &HashSet<PathBuf>,
+) -> Result<bool> {
     if planned_paths.contains(candidate) {
-        return false;
+        return Ok(false);
     }
     if candidate == original_path {
-        return true;
+        return Ok(true);
     }
-    !candidate.exists()
+    match fs::symlink_metadata(candidate) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let parent = candidate
+                .parent()
+                .context("リネーム先の親フォルダを取得できませんでした")?;
+            let actual_parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let metadata = fs::metadata(actual_parent).with_context(|| {
+                format!(
+                    "リネーム先の親フォルダを確認できませんでした: {}",
+                    parent.display()
+                )
+            })?;
+            if !metadata.is_dir() {
+                anyhow::bail!(
+                    "リネーム先の親がフォルダではありません: {}",
+                    parent.display()
+                );
+            }
+            Ok(true)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "リネーム先の存在を確認できませんでした: {}",
+                candidate.display()
+            )
+        }),
+    }
 }
 
 fn is_jpg(path: &Path) -> bool {
@@ -811,17 +854,6 @@ fn is_jpg(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
         })
         .unwrap_or(false)
-}
-
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .map(|name| name.to_string_lossy().starts_with('.'))
-        .unwrap_or(false)
-}
-
-fn file_modified_to_local(path: &Path) -> Option<ZonedDateTime> {
-    let time = fs::metadata(path).ok()?.modified().ok()?;
-    ZonedDateTime::try_from(time).ok()
 }
 
 #[cfg(test)]

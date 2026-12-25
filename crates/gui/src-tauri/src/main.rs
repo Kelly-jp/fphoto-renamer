@@ -108,7 +108,7 @@ fn generate_plan_cmd(request: PlanRequest) -> Result<RenamePlan, String> {
         max_filename_len: request.max_filename_len.unwrap_or(240),
     };
 
-    generate_plan(&options).map_err(|err| err.to_string())
+    generate_plan(&options).map_err(|err| format!("{err:#}"))
 }
 
 #[tauri::command]

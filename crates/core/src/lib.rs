@@ -8,6 +8,7 @@ mod matcher;
 mod metadata;
 mod planner;
 mod sanitize;
+mod scan;
 mod template;
 mod xmp_reader;
 

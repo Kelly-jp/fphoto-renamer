@@ -1,10 +1,10 @@
 use crate::exiftool;
 use crate::metadata::PartialMetadata;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use exif::{Field, Reader as KamadakReader, Value as ExifValue};
 use serde_json::Value as JsonValue;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 
 const FUJIFILM_MAKER_NOTE_PREFIX: &[u8] = b"FUJIFILM";
@@ -32,25 +32,20 @@ const EXIFTOOL_ARGS: &[&str] = &[
     "-PictureMode",
 ];
 
-pub fn read_exif_metadata(path: &Path) -> Result<PartialMetadata> {
+// None means no usable EXIF, not that access to the file failed.
+pub fn read_exif_metadata(path: &Path) -> Result<Option<PartialMetadata>> {
     match read_exif_metadata_with_exiftool(path) {
         Ok(mut exiftool_meta) => {
             if metadata_has_missing_fields(&exiftool_meta) {
-                if let Ok(kamadak_meta) = read_exif_metadata_with_kamadak(path) {
+                if let Some(kamadak_meta) = read_exif_metadata_with_kamadak(path)? {
                     exiftool_meta.merge_missing_from(&kamadak_meta);
                 }
             }
-            Ok(exiftool_meta)
+            Ok(Some(exiftool_meta))
         }
-        Err(exiftool_err) => match read_exif_metadata_with_kamadak(path) {
-            Ok(kamadak_meta) => Ok(kamadak_meta),
-            Err(kamadak_err) => Err(anyhow!(
-                "EXIFを解析できませんでした: {} (exiftool: {}; kamadak-exif: {})",
-                path.display(),
-                exiftool_err,
-                kamadak_err
-            )),
-        },
+        // ExifTool is optional. Preserve fallback for unsupported metadata or
+        // an absent tool, but propagate a file access/read error from Kamadak.
+        Err(_) => read_exif_metadata_with_kamadak(path),
     }
 }
 
@@ -326,16 +321,28 @@ fn normalize_film_simulation_name(raw: &str, allow_unmapped: bool) -> Option<Str
     None
 }
 
-fn read_exif_metadata_with_kamadak(path: &Path) -> Result<PartialMetadata> {
+fn read_exif_metadata_with_kamadak(path: &Path) -> Result<Option<PartialMetadata>> {
     let file = File::open(path)
         .with_context(|| format!("EXIF読み込み対象を開けませんでした: {}", path.display()))?;
     let mut buf = BufReader::new(file);
     let mut reader = KamadakReader::new();
     reader.continue_on_error(true);
-    let exif = reader
+    let exif = match reader
         .read_from_container(&mut buf)
         .or_else(|err| err.distill_partial_result(|_| {}))
-        .with_context(|| format!("EXIFを解析できませんでした: {}", path.display()))?;
+    {
+        Ok(exif) => exif,
+        Err(exif::Error::Io(err))
+            if !matches!(
+                err.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::InvalidData
+            ) =>
+        {
+            return Err(err)
+                .with_context(|| format!("EXIF読み込みに失敗しました: {}", path.display()));
+        }
+        Err(_) => return Ok(None),
+    };
 
     let date = find_field_value(
         &exif,
@@ -367,14 +374,14 @@ fn read_exif_metadata_with_kamadak(path: &Path) -> Result<PartialMetadata> {
     )
     .or_else(|| find_fujifilm_film_simulation(&exif));
 
-    Ok(PartialMetadata {
+    Ok(Some(PartialMetadata {
         date,
         camera_make: normalize(camera_make),
         camera_model: normalize(camera_model),
         lens_make: normalize(lens_make),
         lens_model: normalize(lens_model),
         film_sim: normalize(film_sim),
-    })
+    }))
 }
 
 fn normalize(value: Option<String>) -> Option<String> {
