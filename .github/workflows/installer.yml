@@ -81,13 +81,16 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Verify Rust workspace
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+      # Use each runner's default shell, as in regular CI. On Windows the
+      # ACL tests must not inherit MSYS2's possible backup privileges.
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace
+        run: cargo test --locked --workspace
 
       - name: Install WiX Toolset (Windows)
         if: runner.os == 'Windows'
