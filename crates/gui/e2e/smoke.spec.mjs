@@ -220,6 +220,20 @@ test.describe("Browser UI smoke", () => {
     await expect(page.locator("#applyBtn")).toBeDisabled();
   });
 
+  test("探索失敗時は対象パスと理由を表示し、適用せず操作を再開できる", async ({ page }) => {
+    const reason = "RAWフォルダの探索に失敗しました: /tmp/mock-raw: /tmp/mock-raw/denied: Permission denied (os error 13)";
+    await openWithMock(page, { failCommands: { generate_plan_cmd: reason } });
+    await page.fill("#jpgInput", "/tmp/mock-jpg");
+    await page.click("#applyBtn");
+    await expect(page.locator("#actionMessage")).toContainText(`変換失敗: ${reason}`);
+    await expect(page.locator("#applyBtn")).toBeEnabled();
+    await expect(page.locator("#jpgInput")).toBeEnabled();
+    await expect(page.locator("#undoBtn")).toBeDisabled();
+    const calls = await page.evaluate(() => globalThis.__mockTauriCalls.map((call) => call.cmd));
+    expect(calls).toContain("generate_plan_cmd");
+    expect(calls).not.toContain("apply_plan_cmd");
+  });
+
   test("適用失敗時は失敗メッセージと失敗ログを表示する", async ({ page }) => {
     await openWithMock(page, {
       failCommands: {
