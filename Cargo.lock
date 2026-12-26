@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "fphoto-renamer-cli"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "fphoto-renamer-gui"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "fphoto_renamer_core",
  "jiff",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "fphoto_renamer_core"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "anyhow",
  "directories",

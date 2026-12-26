@@ -13,8 +13,8 @@
 
 | 環境 | GUI | CLI |
 | --- | --- | --- |
-| macOS | `.dmg` | `fphoto-renamer-cli-macos-universal.tar.gz`（Intel・Apple Silicon共通） |
-| Windows | `.msi` | `fphoto-renamer-cli-windows-x86_64.exe` |
+| macOS | `.dmg`（Apple Silicon） | `fphoto-renamer-cli-macos-universal.tar.gz`（Intel・Apple Silicon共通） |
+| Windows | `.msi`（x64） | `fphoto-renamer-cli-windows-x86_64.exe` |
 
 サポート対象はmacOS・Windowsです。Linux向けのビルド・テスト・配布は行いません。
 
@@ -189,11 +189,13 @@ CLIとGUI（Tauri + HTML/CSS/JavaScript）は共通のRust coreを使います�
 
 ### 前提と起動
 
-- Rust stable
+- 最新のRust stable（Rust 1.101.0でビルドを確認済み。間接依存の `cargo-platform 0.3.5` はRust 1.97以上を要求するため、Rust 1.93.0ではビルドできません）
 - GUI実行環境: macOSはWebKit、WindowsはWebView2 Runtime
 - ExifToolを使う場合: PATHに配置するか、`FPHOTO_EXIFTOOL_PATH` に実行ファイルのパスを設定
 - `.app`・インストーラの生成には Tauri CLI 2.12.0 以降の 2.x を使用します。インストールや更新は `cargo install tauri-cli --locked --version '^2.12.0'` で行えます。
 - GUIブラウザUIテスト: Node.js 22・24・26のいずれかの最新版とnpm
+
+Rustupでインストールした安定版が古い場合は、`rustup update stable` で更新してください。
 
 GUIは同梱ExifToolを自動探索します。ExifToolが見つからない場合は `kamadak-exif` にフォールバックします。
 
@@ -205,8 +207,8 @@ cargo run -p fphoto-renamer-gui
 ### ビルド
 
 ```bash
-cargo build --workspace            # Debug
-cargo build --workspace --release  # Release
+cargo build --locked --workspace            # Debug
+cargo build --locked --workspace --release  # Release
 ```
 
 Releaseの生成物は `target/release/fphoto-renamer-cli` と `target/release/fphoto-renamer-gui` です（Windowsは `.exe`）。これは実行ファイルのビルドで、インストーラの生成とは別です。
@@ -224,7 +226,7 @@ ad-hoc 署名で Apple の公証用認証情報を設定していない場合、
 ### テスト
 
 ```bash
-cargo test --workspace
+cargo test --locked --workspace
 ```
 
 個別に実行する場合は `cargo test -p fphoto_renamer_core` または `cargo test -p fphoto-renamer-cli` を使います。
